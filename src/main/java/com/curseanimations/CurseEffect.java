@@ -1,147 +1,148 @@
 package com.curseanimations;
 
-import java.util.ArrayList;
+import java.awt.Graphics2D;
+import java.util.EnumMap;
 import java.util.EnumSet;
-import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Supplier;
+import javax.annotation.Nullable;
+import lombok.Getter;
 import net.runelite.api.Client;
 import net.runelite.api.Model;
 import net.runelite.api.Player;
-import net.runelite.api.PlayerComposition;
 
 /**
- * One playthrough of a curse, or of several at once. The player is swapped for a stand-in that does the movement, with
- * the spells around it. The real player carries on underneath, so nothing about the game itself changes.
+ * One playthrough of a curse, or of several that turned on at once. The spells around the player always go on until the
+ * end. The player's body joins in for as long as it isn't doing anything else.
  */
 class CurseEffect
 {
-	private static final int NONE = -1;
 	/** How long it takes to blend the player's own stance with the movement, and back again, in client ticks. */
 	private static final float FADE_IN = 4;
 	private static final float FADE_OUT = 5;
+	/** How long it takes the body to join in or to leave, if that's halfway. */
+	private static final float JOIN = 4;
 	/** How long it takes the legs to switch between the movement and walking. */
 	private static final float LEGS_FADE = 6;
 
-	private final Client client;
+	private final Supplier<Player> who;
+	private final Wardrobe wardrobe;
 	private final Movement movement;
-	private final List<Spell> spells;
-	private final StandIn standIn;
+	private final Map<Curse, Spell> spells;
 	private final int worldView;
-	private Skeleton skeleton;
+	/** How far the player's waist is from where it is when they're resting. */
+	private float[] waistShift = new float[3];
+	/** What the player's body does now, or null if it does something else. */
+	@Getter
+	@Nullable
+	private Act act;
 	private int time;
 	private float walking;
+	/** How much the body joins in, from 0 to 1. */
+	private float joined;
 
-	private CurseEffect(Client client, Player player, Skeleton skeleton, Movement movement, List<Spell> spells)
+	private CurseEffect(Supplier<Player> who, Wardrobe wardrobe, Player player, Movement movement, Map<Curse, Spell> spells)
 	{
-		this.client = client;
-		this.skeleton = skeleton;
+		this.who = who;
+		this.wardrobe = wardrobe;
 		this.movement = movement;
 		this.spells = spells;
-		this.standIn = new StandIn(client, player);
 		this.worldView = player.getLocalLocation().getWorldView();
-		this.walking = isWalking(player) ? 1 : 0;
+		this.walking = Gait.isWalking(player) ? 1 : 0;
 	}
 
 	/**
+	 * @param who gives the player, or null if they aren't there anymore
 	 * @param curses if there are several, they share the movement of the first
-	 * @return null if it can't play now: the player is busy, or the game is still loading what's needed
+	 * @param free whether the body can join in
+	 * @return null if the game is still loading what's needed
 	 */
-	static CurseEffect start(Client client, CurseAnimationsConfig config, Player player, EnumSet<Curse> curses)
+	@Nullable
+	static CurseEffect start(Client client, CurseAnimationsConfig config, Wardrobe wardrobe, Supplier<Player> who,
+		Player player, EnumSet<Curse> curses, boolean free)
 	{
-		if (isBusy(player))
-		{
-			return null;
-		}
-
-		Skeleton skeleton = Skeleton.find(client, player);
-		if (skeleton == null)
-		{
-			return null;
-		}
-
-		List<Spell> spells = new ArrayList<>();
+		Map<Curse, Spell> spells = new EnumMap<>(Curse.class);
 		for (Curse curse : curses)
 		{
-			Spell spell = curse.createSpell(client, config);
+			Spell spell = curse.createSpell(client, who, config);
 			if (spell == null)
 			{
 				return null;
 			}
-			spells.add(spell);
+			spells.put(curse, spell);
 		}
 
-		CurseEffect effect = new CurseEffect(client, player, skeleton, curses.iterator().next().getMovement(), spells);
-		effect.update(player, Skeleton.modelWithEmptyHands(player));
-		effect.standIn.setVisible(player, true);
+		CurseEffect effect = new CurseEffect(who, wardrobe, player, curses.iterator().next().getMovement(), spells);
+		effect.joined = free ? 1 : 0;
+		effect.update(player, free);
 		return effect;
 	}
 
 	/**
 	 * Moves on by one client tick.
 	 *
+	 * @param free whether the body can join in
 	 * @return false if it's over
 	 */
-	boolean tick()
+	boolean tick(boolean free)
 	{
 		time++;
-		Player player = client.getLocalPlayer();
+		Player player = who.get();
 		if (time >= movement.getLength()
-			|| standIn.hasFailed()
+			|| spells.isEmpty() && joined == 0
 			|| player == null
 			|| player.getLocalLocation().getWorldView() != worldView // stepped onto a boat
-			|| isBusy(player))
+			|| !Skeleton.hasOne(player))
 		{
 			return false;
 		}
 
-		Model model = Skeleton.modelWithEmptyHands(player);
-		if (model != null && !skeleton.fits(model))
-		{
-			// changed gear
-			skeleton = Skeleton.find(client, player);
-			model = Skeleton.modelWithEmptyHands(player);
-		}
-		if (model == null || skeleton == null)
-		{
-			return false;
-		}
-
-		update(player, model);
+		update(player, free);
 		return true;
+	}
+
+	/** Leaves out the spells of these curses from now on. */
+	void drop(Set<Curse> curses)
+	{
+		for (Curse curse : curses)
+		{
+			Spell spell = spells.remove(curse);
+			if (spell != null)
+			{
+				spell.stop();
+			}
+		}
+	}
+
+	void paint(Graphics2D graphics, View view)
+	{
+		spells.values().forEach(spell -> spell.paint(graphics, view));
 	}
 
 	void stop()
 	{
-		standIn.setActive(false);
-		spells.forEach(Spell::stop);
+		spells.values().forEach(Spell::stop);
 	}
 
-	boolean isPlayerHidden()
+	private void update(Player player, boolean free)
 	{
-		return standIn.isOnScreen();
-	}
+		Outfit outfit = wardrobe.getOutfit();
+		Model model = player.getModel();
+		Hands hands = outfit == null || model == null ? null : outfit.look(model);
+		if (hands != null)
+		{
+			waistShift = outfit.getSkeleton().getWaistShift(hands.getPoints(model));
+		}
 
-	/**
-	 * Attacking, eating and so on take over straight away.
-	 */
-	private static boolean isBusy(Player player)
-	{
-		PlayerComposition composition = player.getPlayerComposition();
-		return player.getAnimation() != NONE || composition == null || composition.getTransformedNpcId() != NONE;
-	}
-
-	private static boolean isWalking(Player player)
-	{
-		return player.getPoseAnimation() != player.getIdlePoseAnimation();
-	}
-
-	private void update(Player player, Model model)
-	{
-		walking = Math.max(0, Math.min(1, walking + (isWalking(player) ? 1 : -1) / LEGS_FADE));
+		// this also has to work when there's no outfit yet, because that can take a while in a fight
+		walking = Math.max(0, Math.min(1, walking + (Gait.isWalking(player) ? 1 : -1) / LEGS_FADE));
+		joined = Math.max(0, Math.min(1, joined + (free ? 1 : -1) / JOIN));
 		float[] settings = movement.at(time);
-		Pose pose = new Pose(settings, skeleton.getBuild(), walking, skeleton.getWaistShift(model));
-		float strength = Math.min(1, Math.min(time / FADE_IN, (movement.getLength() - time) / FADE_OUT));
-		strength *= strength * (3 - 2 * strength); // starts and ends gently
-		standIn.set(skeleton, pose, strength, strength * (1 - walking));
-		spells.forEach(spell -> spell.update(player, time, settings, pose));
+		Pose pose = Pose.emptyHanded(settings, Build.of(player).getJoints(), walking, waistShift);
+		float strength = Act.ease(joined)
+			* Act.ease(Math.min(1, Math.min(time / FADE_IN, (movement.getLength() - time) / FADE_OUT)));
+		act = joined == 0 ? null : new PoseAct(pose, strength, strength * (1 - walking), free);
+		spells.values().forEach(spell -> spell.update(player, time, settings, pose));
 	}
 }

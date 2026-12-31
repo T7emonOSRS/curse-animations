@@ -3,7 +3,13 @@ package com.curseanimations;
 import com.curseanimations.Pose.Part;
 import java.util.Arrays;
 import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
+import javax.annotation.Nullable;
+import lombok.Getter;
 import net.runelite.api.Animation;
 import net.runelite.api.Client;
 import net.runelite.api.Model;
@@ -13,7 +19,7 @@ import net.runelite.api.gameval.AnimationID;
 import net.runelite.api.kit.KitType;
 
 /**
- * The player's model, divided into body parts so that it can be posed.
+ * The player's model with everything they wear, divided into body parts so that it can be posed.
  */
 class Skeleton
 {
@@ -65,44 +71,73 @@ class Skeleton
 	private static final float STILL = 0.3f;
 	/** The foot is everything on the lower leg that's below this height. */
 	private static final float ANKLE_HEIGHT = 10;
-	private static final int NO_ANIMATION = -1;
-	private static final int NOTHING = 0;
+	private static final int NO_NPC = -1;
+	/**
+	 * In this animation the player only fades away, without moving a muscle. That makes it the way to see how a model is
+	 * before any animation: without a pose animation, the game falls back on the one for standing still.
+	 */
+	private static final int NEUTRAL_POSE = AnimationID.VMQ4_HUMAN_FADEOUT_WALKMERGE;
 
-	private final Pose.Build build;
-	private final int[] faces;
-	private final float[][] rest;
+	/** With fewer points than this, there's no telling how a body part is turned. */
+	private static final int ENOUGH_POINTS = 4;
+	/** If nothing of a weapon is this close to the middle of the body, there's one in each hand. */
+	private static final float BETWEEN = 8;
+
+	@Getter
+	private final Build build;
+	private final Mesh rest;
+	/** Which body part each point belongs to. */
+	@Getter
 	private final Part[] parts;
-
-	private Skeleton(Pose.Build build, int[] faces, float[][] rest, Part[] parts)
-	{
-		this.build = build;
-		this.faces = faces;
-		this.rest = rest;
-		this.parts = parts;
-	}
+	/** The points of every body part. */
+	private final Map<Part, int[]> points = new EnumMap<>(Part.class);
+	/** Which label goes with each point in old animations, and where the point is in a resting model from back then. */
+	@Nullable
+	private final int[] labels;
+	@Nullable
+	private final float[][] oldPoints;
+	/** The points of a weapon by label, because some of them have parts that move by themselves. */
+	private final Map<Integer, int[]> weaponPoints = new HashMap<>();
 
 	/**
-	 * @return null if the game is still loading what's needed, which it does in the background
+	 * @param labels which label goes with each point in old animations, or null if those aren't there
+	 * @param oldPoints where the points are in a resting model from back then
 	 */
-	static Skeleton find(Client client, Player player)
+	Skeleton(Build build, Mesh rest, Part[] parts, @Nullable int[] labels, @Nullable float[][] oldPoints)
 	{
-		// without a pose animation, the game leaves the model as it is before any animation
+		this.build = build;
+		this.rest = rest;
+		this.parts = parts;
+		this.labels = labels;
+		this.oldPoints = oldPoints;
+		for (Part part : Part.values())
+		{
+			points.put(part, IntStream.range(0, parts.length).filter(i -> parts[i] == part).toArray());
+		}
+		if (labels != null)
+		{
+			Arrays.stream(points.get(Part.WEAPON)).map(i -> labels[i]).distinct().forEach(label -> weaponPoints.put(label,
+				Arrays.stream(points.get(Part.WEAPON)).filter(i -> labels[i] == label).toArray()));
+		}
+	}
+
+	/** @return false if the player looks like a monster at the moment */
+	static boolean hasOne(Player player)
+	{
+		PlayerComposition composition = player.getPlayerComposition();
+		return composition != null && composition.getTransformedNpcId() == NO_NPC;
+	}
+
+	/** Lets the player's model be the way it is before any animation, for as long as something takes. */
+	static <T> T atRest(Player player, Supplier<T> something)
+	{
 		int poseAnimation = player.getPoseAnimation();
 		int poseFrame = player.getPoseAnimationFrame();
-		player.setPoseAnimation(NO_ANIMATION);
+		player.setPoseAnimation(NEUTRAL_POSE);
+		player.setPoseAnimationFrame(0);
 		try
 		{
-			Model model = modelWithEmptyHands(player);
-			if (model == null)
-			{
-				return null;
-			}
-
-			Pose.Build build = player.getPlayerComposition().getGender() == 0 ? Pose.Build.MALE : Pose.Build.FEMALE;
-			int[] faces = Arrays.copyOf(model.getFaceIndices1(), model.getFaceCount());
-			float[][] rest = copyPoints(model, model.getVerticesCount());
-			Part[] parts = findParts(client, player, rest);
-			return parts == null ? null : new Skeleton(build, faces, rest, parts);
+			return something.get();
 		}
 		finally
 		{
@@ -111,7 +146,41 @@ class Skeleton
 		}
 	}
 
-	private static Part[] findParts(Client client, Player player, float[][] rest)
+	/**
+	 * Lets the player wear other things, for as long as something takes. The game has to make a new model for that, and
+	 * then the old one again, so this isn't for every frame.
+	 */
+	static <T> T wearing(Player player, Map<KitType, Integer> other, Supplier<T> something)
+	{
+		PlayerComposition composition = player.getPlayerComposition();
+		int[] equipment = composition.getEquipmentIds();
+		int[] own = equipment.clone();
+		other.forEach((slot, id) -> equipment[slot.getIndex()] = id);
+		composition.setHash();
+		try
+		{
+			return something.get();
+		}
+		finally
+		{
+			System.arraycopy(own, 0, equipment, 0, own.length);
+			composition.setHash();
+		}
+	}
+
+	/** @return something that's the same for two points if they're in the same place */
+	static List<Float> getPoint(float[][] points, int i)
+	{
+		return Arrays.asList(points[0][i], points[1][i], points[2][i]);
+	}
+
+	/**
+	 * @param rest the points of the player's model at rest, as they are now
+	 * @param loaded whether the animations for this are known to be there
+	 * @return which body part each of them belongs to, or null if the game is still loading what's needed
+	 */
+	@Nullable
+	static Part[] findParts(Client client, Player player, float[][] rest, boolean loaded)
 	{
 		Map<Clue, boolean[]> clues = new EnumMap<>(Clue.class);
 		boolean complete = true;
@@ -123,7 +192,7 @@ class Skeleton
 			{
 				float[][] a = pose(client, player, clue.frames[f], clue.frames[f + 1], rest);
 				float[][] b = pose(client, player, clue.frames[f + 2], clue.frames[f + 3], rest);
-				if (a == null || b == null)
+				if (a == null || b == null || !loaded && (!moved(a, rest) || !moved(b, rest)))
 				{
 					complete = false; // but carry on, so that everything that's missing loads at the same time
 					continue;
@@ -181,31 +250,34 @@ class Skeleton
 		{
 			return Part.CAPE;
 		}
-		return clues.get(Clue.UPPER_BODY)[point] ? Part.BODY : Part.HIPS;
+		if (clues.get(Clue.UPPER_BODY)[point])
+		{
+			return Part.BODY;
+		}
+		return y > 0 ? Part.FLOOR : Part.HIPS;
 	}
 
 	/**
-	 * @return where the points are in a frame of a stock animation, or null if that animation isn't loaded yet
+	 * @return where the points are in a frame of a stock animation, or null if the game is still loading that. It can also
+	 * still be loading if none of them move.
 	 */
-	private static float[][] pose(Client client, Player player, int animationId, int frame, float[][] rest)
+	@Nullable
+	static float[][] pose(Client client, Player player, int animationId, int frame, float[][] rest)
 	{
 		Animation animation = client.loadAnimation(animationId);
-		Model model = modelWithEmptyHands(player);
+		Model model = player.getModel();
 		if (animation == null || model == null || model.getVerticesCount() != rest[0].length)
 		{
 			return null;
 		}
 
-		Model posed = client.applyTransformations(model, animation, frame, null, 0);
-		float[][] points = copyPoints(posed, rest[0].length);
-		for (int i = 0; i < rest[0].length; i++)
-		{
-			if (moved(points, rest, i))
-			{
-				return points;
-			}
-		}
-		return null; // an animation that isn't loaded yet leaves the model untouched
+		return Mesh.copyPoints(client.applyTransformations(model, animation, frame, null, 0));
+	}
+
+	/** @return whether any of the points are in another place */
+	static boolean moved(float[][] a, float[][] b)
+	{
+		return IntStream.range(0, a[0].length).anyMatch(i -> moved(a, b, i));
 	}
 
 	private static boolean moved(float[][] a, float[][] b, int i)
@@ -213,38 +285,71 @@ class Skeleton
 		return Math.abs(a[0][i] - b[0][i]) + Math.abs(a[1][i] - b[1][i]) + Math.abs(a[2][i] - b[2][i]) > STILL;
 	}
 
-	/** The game reuses the arrays of a posed model for the next one, so they have to be copied to compare them. */
-	private static float[][] copyPoints(Model model, int count)
+	/** @return a skeleton for another model of the same player */
+	Skeleton with(Mesh mesh, Part[] parts)
 	{
-		return new float[][]{
-			Arrays.copyOf(model.getVerticesX(), count),
-			Arrays.copyOf(model.getVerticesY(), count),
-			Arrays.copyOf(model.getVerticesZ(), count)
-		};
+		return new Skeleton(build, mesh, parts, null, null);
 	}
 
 	/**
-	 * The player as they stand there now, but without weapon and shield. The original animation didn't show those.
+	 * @param oldBody someone from 2012 with the same gear, or an empty one without the old files
+	 * @return the same skeleton, but now it can be moved by old animations
 	 */
-	static Model modelWithEmptyHands(Player player)
+	Skeleton label(OldBody oldBody)
 	{
-		PlayerComposition composition = player.getPlayerComposition();
-		int[] equipment = composition.getEquipmentIds();
-		int weapon = equipment[KitType.WEAPON.getIndex()];
-		int shield = equipment[KitType.SHIELD.getIndex()];
-		equipment[KitType.WEAPON.getIndex()] = NOTHING;
-		equipment[KitType.SHIELD.getIndex()] = NOTHING;
-		composition.setHash();
-		try
+		int[] labels = new int[parts.length];
+		float[][] oldPoints = new float[3][parts.length];
+		for (int i = 0; i < parts.length; i++)
 		{
-			return player.getModel();
+			float[] point = getOldPoint(i);
+			labels[i] = oldBody.findLabel(parts[i], point);
+			for (int axis = 0; axis < point.length; axis++)
+			{
+				oldPoints[axis][i] = point[axis];
+			}
 		}
-		finally
+		return new Skeleton(build, rest, parts, labels, oldPoints);
+	}
+
+	/** @return where a point would be if this was the body from 2012 */
+	private float[] getOldPoint(int i)
+	{
+		float[] point = {rest.points[0][i], rest.points[1][i], rest.points[2][i]};
+		return build.getJoints().fit(parts[i], point, build.getOldJoints());
+	}
+
+	/** Lets old animations know about a weapon that wasn't there back then. It can also be a pair, one in each hand. */
+	void addWeapon(OldBody oldBody)
+	{
+		int[] own = points.get(Part.WEAPON);
+		boolean pair = Arrays.stream(own).anyMatch(i -> rest.points[0][i] > BETWEEN)
+			&& Arrays.stream(own).anyMatch(i -> rest.points[0][i] < -BETWEEN)
+			&& Arrays.stream(own).noneMatch(i -> Math.abs(rest.points[0][i]) < BETWEEN);
+		Arrays.stream(own).forEach(i -> oldBody.addWeapon(getOldPoint(i), pair && rest.points[0][i] > 0));
+	}
+
+	/** Lets old animations know about the player's shield. */
+	void addShield(OldBody oldBody)
+	{
+		Arrays.stream(points.get(Part.SHIELD)).forEach(i -> oldBody.addShield(getOldPoint(i)));
+	}
+
+	/** @return this one with something extra. The points and faces of that come last. */
+	Skeleton join(Gear gear)
+	{
+		Skeleton extra = new Skeleton(build, gear.getMesh(), gear.getParts(), gear.getLabels(), gear.getOldPoints());
+		int count = parts.length;
+		Part[] allParts = Arrays.copyOf(parts, count + extra.parts.length);
+		System.arraycopy(extra.parts, 0, allParts, count, extra.parts.length);
+		int[] allLabels = Arrays.copyOf(labels, allParts.length);
+		System.arraycopy(extra.labels, 0, allLabels, count, extra.parts.length);
+		float[][] allPoints = new float[oldPoints.length][];
+		for (int axis = 0; axis < allPoints.length; axis++)
 		{
-			equipment[KitType.WEAPON.getIndex()] = weapon;
-			equipment[KitType.SHIELD.getIndex()] = shield;
-			composition.setHash();
+			allPoints[axis] = Arrays.copyOf(oldPoints[axis], allParts.length);
+			System.arraycopy(extra.oldPoints[axis], 0, allPoints[axis], count, extra.parts.length);
 		}
+		return new Skeleton(build, rest.join(extra.rest), allParts, allLabels, allPoints);
 	}
 
 	/**
@@ -253,61 +358,162 @@ class Skeleton
 	 */
 	boolean fits(Model model)
 	{
-		// spell effects on the player are added to the end of their model, so only look at the first part
-		return model.getVerticesCount() >= parts.length
-			&& model.getFaceCount() >= faces.length
-			&& Arrays.equals(faces, 0, faces.length, model.getFaceIndices1(), 0, faces.length);
+		return rest.hasSameFaces(model);
 	}
 
 	/**
-	 * Puts the player's model into a pose.
+	 * Puts the player into a pose.
 	 *
-	 * @param model the player as the game would draw them now
+	 * @param points where all points of the player's model are now. This changes them.
 	 * @param strength how much of the pose to use, from 0 to 1. The rest stays the way the game has it.
 	 * @param legStrength the same for the hips and legs
 	 */
-	void apply(Model model, Pose pose, float strength, float legStrength)
+	void apply(float[][] points, Pose pose, float strength, float legStrength)
 	{
-		float[] x = model.getVerticesX();
-		float[] y = model.getVerticesY();
-		float[] z = model.getVerticesZ();
 		for (int i = 0; i < parts.length; i++)
 		{
 			float amount = parts[i].isUpperBody() ? strength : legStrength;
 			if (amount > 0)
 			{
-				float[] target = pose.get(parts[i]).apply(rest[0][i], rest[1][i], rest[2][i]);
-				x[i] += (target[0] - x[i]) * amount;
-				y[i] += (target[1] - y[i]) * amount;
-				z[i] += (target[2] - z[i]) * amount;
+				float[] now = {points[0][i], points[1][i], points[2][i]};
+				float[] before = {rest.points[0][i], rest.points[1][i], rest.points[2][i]};
+				float[] target = pose.place(parts[i], before, now);
+				for (int axis = 0; axis < now.length; axis++)
+				{
+					points[axis][i] += (target[axis] - now[axis]) * amount;
+				}
 			}
 		}
 	}
 
 	/**
-	 * Walking and running make the body go up and down.
+	 * Moves the player the way an old animation does.
 	 *
-	 * @return how far the waist is from where it is in the resting model
+	 * @param points where all points of the player's model are now. This changes them.
+	 * @param places where everything with each label goes
+	 * @param strength how much of it to use, from 0 to 1. The rest stays the way the game has it.
+	 * @param walking how much the player is walking, from 0 to 1. The legs carry on with that.
 	 */
-	float[] getWaistShift(Model model)
+	void apply(float[][] points, Placement[] places, float strength, float walking)
 	{
-		float[] shift = new float[3];
-		int points = 0;
-		for (int i = 0; i < parts.length; i++)
+		if (labels == null || oldPoints == null)
 		{
-			if (parts[i] == Part.BODY && Math.abs(rest[1][i] - build.getWaistHeight()) < 12)
+			return;
+		}
+
+		float[][] target = new float[points.length][labels.length];
+		for (int i = 0; i < labels.length; i++)
+		{
+			float[] point = labels[i] == OldBody.NO_LABEL
+				? new float[]{points[0][i], points[1][i], points[2][i]}
+				: places[labels[i]].apply(oldPoints[0][i], oldPoints[1][i], oldPoints[2][i]);
+			for (int axis = 0; axis < point.length; axis++)
 			{
-				shift[0] += model.getVerticesX()[i] - rest[0][i];
-				shift[1] += model.getVerticesY()[i] - rest[1][i];
-				shift[2] += model.getVerticesZ()[i] - rest[2][i];
-				points++;
+				target[axis][i] = point[axis];
 			}
 		}
-		return points == 0 ? shift : new float[]{shift[0] / points, shift[1] / points, shift[2] / points};
+
+		moveTowards(points, target, strength, walking);
 	}
 
-	Pose.Build getBuild()
+	/**
+	 * @param points where all points of the player's model are now. This changes them.
+	 * @param target where they should be
+	 * @param strength how far to go, from 0 to 1
+	 * @param walking how much the player is walking, from 0 to 1. The legs carry on with that.
+	 */
+	void moveTowards(float[][] points, float[][] target, float strength, float walking)
 	{
-		return build;
+		// the upper body goes along with the hips when those are walking
+		float[] walkingHips = getWaistShift(points);
+		float[] hips = getWaistShift(target);
+		for (int axis = 0; axis < points.length; axis++)
+		{
+			float shift = (walkingHips[axis] - hips[axis]) * walking;
+			for (int i = 0; i < parts.length; i++)
+			{
+				boolean upper = parts[i].isUpperBody();
+				float to = target[axis][i] + (upper ? shift : 0);
+				points[axis][i] += (to - points[axis][i]) * strength * (upper ? 1 : 1 - walking);
+			}
+		}
+	}
+
+	/**
+	 * @param label the label of a part of the weapon
+	 * @param now where all points of the player's model are now
+	 * @return where that is, compared with the resting model
+	 */
+	Placement getWeaponPlace(int label, float[][] now)
+	{
+		int[] own = weaponPoints.get(label);
+		return own == null || own.length < ENOUGH_POINTS
+			? getPlace(Part.WEAPON, now)
+			: Placement.between(pick(rest.points, own), pick(now, own));
+	}
+
+	/**
+	 * @param now where all points of the player's model are now
+	 * @return where a body part is, compared with the resting model
+	 */
+	Placement getPlace(Part part, float[][] now)
+	{
+		int[] own = points.get(part);
+		if (own.length < ENOUGH_POINTS && part.getParent() != null)
+		{
+			return getPlace(part.getParent(), now);
+		}
+		return own.length < ENOUGH_POINTS ? Placement.AT_REST : Placement.between(pick(rest.points, own), pick(now, own));
+	}
+
+	private static float[][] pick(float[][] points, int[] which)
+	{
+		float[][] picked = new float[which.length][];
+		for (int i = 0; i < which.length; i++)
+		{
+			picked[i] = new float[]{points[0][which[i]], points[1][which[i]], points[2][which[i]]};
+		}
+		return picked;
+	}
+
+	/**
+	 * Walking and running make the body go up and down.
+	 *
+	 * @param now where all points of the player's model are now
+	 * @return how far the waist is from where it is in the resting model
+	 */
+	float[] getWaistShift(float[][] now)
+	{
+		float[] shift = new float[3];
+		int count = 0;
+		for (int i : points.get(Part.BODY))
+		{
+			if (Math.abs(rest.points[1][i] - build.getJoints().waist[1]) < 12)
+			{
+				for (int axis = 0; axis < shift.length; axis++)
+				{
+					shift[axis] += now[axis][i] - rest.points[axis][i];
+				}
+				count++;
+			}
+		}
+		return count == 0 ? shift : new float[]{shift[0] / count, shift[1] / count, shift[2] / count};
+	}
+
+	Joints getJoints()
+	{
+		return build.getJoints();
+	}
+
+	/** @return which label goes with a point in old animations */
+	int getLabel(int point)
+	{
+		return labels == null ? OldBody.NO_LABEL : labels[point];
+	}
+
+	/** @return the player's model from before any animation */
+	Mesh getMesh()
+	{
+		return rest;
 	}
 }

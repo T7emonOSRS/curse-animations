@@ -2,10 +2,12 @@ package com.curseanimations;
 
 import java.awt.Color;
 import java.util.Arrays;
+import java.util.function.Supplier;
 import net.runelite.api.Client;
 import net.runelite.api.JagexColor;
 import net.runelite.api.Model;
 import net.runelite.api.ModelData;
+import net.runelite.api.Player;
 
 /**
  * An orb that floats near the player. It can be any size, and see-through.
@@ -27,9 +29,9 @@ class Orb extends PlayerObject
 	private float radius;
 	private float opacity;
 
-	private Orb(Client client, ModelData ball, Color colour)
+	private Orb(Client client, Supplier<Player> who, ModelData ball, Color colour)
 	{
-		super(client);
+		super(client, who);
 		// the model that this makes uses the same arrays, so it can be changed later
 		ModelData own = ball.cloneVertices()
 			.cloneTransparencies(true)
@@ -43,13 +45,11 @@ class Orb extends PlayerObject
 		setModel(own.light(ModelData.DEFAULT_AMBIENT + 16, 1200, -30, -50, -30));
 	}
 
-	/**
-	 * @return null if the game is still loading the model
-	 */
-	static Orb create(Client client, Color colour)
+	/** @return null if the game is still loading the model */
+	static Orb create(Client client, Supplier<Player> who, Color colour)
 	{
 		ModelData ball = client.loadModelData(MODEL);
-		return ball == null ? null : new Orb(client, ball, colour);
+		return ball == null ? null : new Orb(client, who, ball, colour);
 	}
 
 	/**
@@ -61,6 +61,18 @@ class Orb extends PlayerObject
 		this.middle = middle;
 		this.radius = radius;
 		this.opacity = opacity;
+	}
+
+	/** @return its radius in model units. RuneLite uses getRadius for something else. */
+	float getSize()
+	{
+		return radius;
+	}
+
+	/** @return how much light it gives: more if it's larger, and less if it's more see-through */
+	float getLight()
+	{
+		return radius * radius * opacity;
 	}
 
 	@Override

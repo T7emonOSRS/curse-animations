@@ -1,5 +1,6 @@
 package com.curseanimations;
 
+import java.util.function.Supplier;
 import net.runelite.api.Client;
 import net.runelite.api.Perspective;
 import net.runelite.api.Player;
@@ -12,11 +13,14 @@ import net.runelite.api.coords.LocalPoint;
 abstract class PlayerObject extends RuneLiteObject
 {
 	private final Client client;
+	private final Supplier<Player> who;
 
-	PlayerObject(Client client)
+	/** @param who gives the player, or null if they aren't there */
+	PlayerObject(Client client, Supplier<Player> who)
 	{
 		super(client);
 		this.client = client;
+		this.who = who;
 	}
 
 	void setVisible(Player player, boolean visible)
@@ -31,7 +35,7 @@ abstract class PlayerObject extends RuneLiteObject
 	@Override
 	public void tick(int ticksSinceLastFrame)
 	{
-		Player player = client.getLocalPlayer();
+		Player player = who.get();
 		if (player != null)
 		{
 			follow(player);

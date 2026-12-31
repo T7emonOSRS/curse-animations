@@ -1,14 +1,18 @@
 package com.curseanimations;
 
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.Map;
+import java.util.Set;
+import javax.annotation.Nullable;
+import lombok.Getter;
 
 /**
  * How the player stands at one moment. Distances are in model units (a player is about 200 tall), angles in degrees.
  */
 class Pose
 {
-	/** What can be set. Both arms do the same, but the legs don't. */
+	/** What can be set. If both arms move, they do the same. */
 	enum Setting
 	{
 		/** How far the hips drop. The knees bend by themselves. */
@@ -31,10 +35,6 @@ class Pose
 		INWARD,
 		/** 0 is a straight arm. */
 		ELBOW,
-		/** How far the left foot is behind. The right foot stays where it is. */
-		STEP_BACK,
-		/** How far the left foot is off the ground while it steps. */
-		STEP_UP,
 		/** How far the heels are lifted, turning on the toes. */
 		LEFT_HEEL,
 		RIGHT_HEEL,
@@ -49,47 +49,52 @@ class Pose
 	/** Parts of the body that move as one piece. */
 	enum Part
 	{
-		BODY, HEAD, CAPE, LEFT_ARM, LEFT_FOREARM, RIGHT_ARM, RIGHT_FOREARM,
-		HIPS, LEFT_THIGH, LEFT_SHIN, LEFT_FOOT, RIGHT_THIGH, RIGHT_SHIN, RIGHT_FOOT;
+		BODY, HEAD, CAPE, LEFT_ARM, LEFT_FOREARM, SHIELD, RIGHT_ARM, RIGHT_FOREARM, WEAPON,
+		HIPS, LEFT_THIGH, LEFT_SHIN, LEFT_FOOT, RIGHT_THIGH, RIGHT_SHIN, RIGHT_FOOT,
+		/** Something between the feet that never moves. */
+		FLOOR;
 
 		boolean isUpperBody()
 		{
 			return ordinal() < HIPS.ordinal();
 		}
-	}
 
-	/** Where the joints are in the resting model. Up is negative, forwards is negative, and the left is positive. */
-	enum Build
-	{
-		MALE(new float[]{0, -167, -3}, new float[]{0, -110, 0}, new float[]{24, -153, 0}, new float[]{27, -131, 1},
-			new float[]{31, -96, 1}, new float[]{10, -94, 0}, new float[]{9, -53, -1}, new float[]{10, -9, 2}),
-		FEMALE(new float[]{0, -166, 1}, new float[]{0, -117, -1}, new float[]{21, -148, 1}, new float[]{22, -127, 2},
-			new float[]{26, -92, 1}, new float[]{9, -99, 1}, new float[]{8, -52, -1}, new float[]{8, -9, 2});
-
-		private final float[] neck;
-		private final float[] waist;
-		private final float[] shoulder;
-		private final float[] elbow;
-		private final float[] fist;
-		private final float[] hip;
-		private final float[] knee;
-		private final float[] ankle;
-
-		Build(float[] neck, float[] waist, float[] shoulder, float[] elbow, float[] fist, float[] hip, float[] knee, float[] ankle)
+		boolean isOnTheLeft()
 		{
-			this.neck = neck;
-			this.waist = waist;
-			this.shoulder = shoulder;
-			this.elbow = elbow;
-			this.fist = fist;
-			this.hip = hip;
-			this.knee = knee;
-			this.ankle = ankle;
+			return this == SHIELD || name().startsWith("LEFT");
 		}
 
-		float getWaistHeight()
+		/** @return the part that this one hangs on to, or null for the body itself */
+		@Nullable
+		Part getParent()
 		{
-			return waist[1];
+			switch (this)
+			{
+				case BODY:
+				case FLOOR:
+					return null;
+				case LEFT_FOREARM:
+					return LEFT_ARM;
+				case RIGHT_FOREARM:
+					return RIGHT_ARM;
+				case SHIELD:
+					return LEFT_FOREARM;
+				case WEAPON:
+					return RIGHT_FOREARM;
+				case LEFT_THIGH:
+				case RIGHT_THIGH:
+					return HIPS;
+				case LEFT_SHIN:
+					return LEFT_THIGH;
+				case RIGHT_SHIN:
+					return RIGHT_THIGH;
+				case LEFT_FOOT:
+					return LEFT_SHIN;
+				case RIGHT_FOOT:
+					return RIGHT_SHIN;
+				default:
+					return BODY;
+			}
 		}
 	}
 
@@ -98,65 +103,105 @@ class Pose
 	private static final float[] FOOT = {10, -1, 1};
 	private static final float[] TOES = {10, -1, -13};
 
-	private static final int LEFT = 1;
-	private static final int RIGHT = -1;
+	private static final int LEFT = Joints.LEFT;
+	private static final int RIGHT = Joints.RIGHT;
 
+	/** Where to put each part. If a part isn't in here, it stays the way the game has it. */
 	private final Map<Part, Placement> placements = new EnumMap<>(Part.class);
-	private final float[] leftFist;
-	private final float[] rightFist;
+	/** The parts that are moved from where the game has them now, instead of from the resting model. */
+	private final Set<Part> alreadyPosed = EnumSet.noneOf(Part.class);
+	@Getter
+	private float[] leftFist;
+	@Getter
+	private float[] rightFist;
+
+	private Pose()
+	{
+	}
 
 	/**
+	 * For a movement of the whole body, with nothing in the player's hands.
+	 *
 	 * @param settings the value of every {@link Setting}
 	 * @param walking how much to follow the hips of the walking player instead, from 0 to 1
 	 * @param walkingHips how far those are from where they are in the resting model
 	 */
-	Pose(float[] settings, Build build, float walking, float[] walkingHips)
+	static Pose emptyHanded(float[] settings, Joints joints, float walking, float[] walkingHips)
+	{
+		Pose pose = new Pose();
+		Placement body = pose.body(settings, joints, walking, walkingHips);
+		pose.leftFist = pose.arm(settings, joints, LEFT, body, Part.LEFT_ARM, Part.LEFT_FOREARM);
+		pose.rightFist = pose.arm(settings, joints, RIGHT, body, Part.RIGHT_ARM, Part.RIGHT_FOREARM);
+		return pose;
+	}
+
+	/**
+	 * For a movement of only the left arm, with the shield if there is one. The rest of the upper body turns along with
+	 * it, but otherwise carries on with what it was doing.
+	 *
+	 * @param body where the game has the upper body now, compared with the resting model
+	 */
+	static Pose leftArm(float[] settings, Joints joints, Placement body)
+	{
+		Pose pose = new Pose();
+		Placement turn = Placement.AT_REST.turn(body.apply(joints.waist), 0, 0, get(settings, Setting.TWIST));
+		pose.alreadyPosed.addAll(
+			EnumSet.of(Part.BODY, Part.HEAD, Part.CAPE, Part.RIGHT_ARM, Part.RIGHT_FOREARM, Part.WEAPON));
+		pose.alreadyPosed.forEach(part -> pose.placements.put(part, turn));
+		pose.placements.put(Part.HEAD, turn.turn(body.apply(joints.neck), 0, 0, get(settings, Setting.TURN)));
+		pose.leftFist = pose.arm(settings, joints, LEFT, turn.after(body), Part.LEFT_ARM, Part.LEFT_FOREARM);
+		pose.placements.put(Part.SHIELD, pose.placements.get(Part.LEFT_FOREARM));
+		return pose;
+	}
+
+	/**
+	 * Everything but the arms.
+	 *
+	 * @return where the upper body is
+	 */
+	private Placement body(float[] settings, Joints joints, float walking, float[] walkingHips)
 	{
 		Placement hips = Placement.AT_REST.move(
 			walkingHips[0] * walking,
 			walkingHips[1] * walking + get(settings, Setting.CROUCH) * (1 - walking),
 			walkingHips[2] * walking - get(settings, Setting.THRUST) * (1 - walking));
 		float lean = get(settings, Setting.LEAN);
-		Placement body = hips.turn(build.waist, lean, 0, get(settings, Setting.TWIST));
+		Placement body = hips.turn(joints.waist, lean, 0, get(settings, Setting.TWIST));
 		placements.put(Part.HIPS, hips);
 		placements.put(Part.BODY, body);
-		placements.put(Part.HEAD, body.turn(build.neck, get(settings, Setting.NOD), 0, get(settings, Setting.TURN)));
+		placements.put(Part.HEAD, body.turn(joints.neck, get(settings, Setting.NOD), 0, get(settings, Setting.TURN)));
 		placements.put(Part.CAPE, body.turn(CAPE_FOLD, 8 + walking * 20 - lean, 0, 0));
 
-		leftFist = arm(settings, build, LEFT, Part.LEFT_ARM, Part.LEFT_FOREARM);
-		rightFist = arm(settings, build, RIGHT, Part.RIGHT_ARM, Part.RIGHT_FOREARM);
-
-		// where the feet are when standing still, apart from the step: one in front, both pointing outwards
-		leg(build, LEFT, Part.LEFT_THIGH, Part.LEFT_SHIN, Part.LEFT_FOOT, Placement.AT_REST
-			.move(2, -get(settings, Setting.STEP_UP), get(settings, Setting.STEP_BACK))
+		// where the feet are when standing still: one in front, both pointing outwards
+		leg(joints, LEFT, Part.LEFT_THIGH, Part.LEFT_SHIN, Part.LEFT_FOOT, Placement.AT_REST
+			.move(2, 0, 26)
 			.turn(mirror(FOOT, LEFT), 0, 0, -10)
 			.turn(mirror(TOES, LEFT), get(settings, Setting.LEFT_HEEL), 0, 0));
-		leg(build, RIGHT, Part.RIGHT_THIGH, Part.RIGHT_SHIN, Part.RIGHT_FOOT, Placement.AT_REST
+		leg(joints, RIGHT, Part.RIGHT_THIGH, Part.RIGHT_SHIN, Part.RIGHT_FOOT, Placement.AT_REST
 			.move(-11, 0, -11)
 			.turn(mirror(FOOT, RIGHT), 0, 0, 16)
 			.turn(mirror(TOES, RIGHT), get(settings, Setting.RIGHT_HEEL), 0, 0));
+		return body;
 	}
 
-	private float[] arm(float[] settings, Build build, int side, Part arm, Part forearm)
+	private float[] arm(float[] settings, Joints joints, int side, Placement body, Part arm, Part forearm)
 	{
 		float swing = get(settings, Setting.SWING);
 		float shrug = Math.max(0, swing - 60) / 15; // raising your arms lifts your shoulders
-		Placement upper = placements.get(Part.BODY).move(0, -shrug, 0).turn(mirror(build.shoulder, side),
+		Placement upper = body.move(0, -shrug, 0).turn(mirror(joints.shoulder, side),
 			-swing, -side * get(settings, Setting.OUT), side * get(settings, Setting.INWARD));
-		Placement lower = upper.turn(mirror(build.elbow, side), -get(settings, Setting.ELBOW), 0, 0);
+		Placement lower = upper.turn(mirror(joints.elbow, side), -get(settings, Setting.ELBOW), 0, 0);
 		placements.put(arm, upper);
 		placements.put(forearm, lower);
-		return lower.apply(mirror(build.fist, side));
+		return lower.apply(mirror(joints.fist, side));
 	}
 
-	/**
-	 * Bends the hip and knee so that the leg reaches the foot.
-	 */
-	private void leg(Build build, int side, Part thighPart, Part shinPart, Part footPart, Placement foot)
+	/** Bends the hip and knee so that the leg reaches the foot. */
+	private void leg(Joints joints, int side, Part thighPart, Part shinPart, Part footPart, Placement foot)
 	{
-		float[] hip = mirror(build.hip, side);
-		float[] knee = mirror(build.knee, side);
-		float[] ankle = mirror(build.ankle, side);
+		float[] hip = mirror(joints.hip, side);
+		float[] knee = mirror(joints.knee, side);
+		float[] ankle = mirror(joints.ankle, side);
 
 		Placement hips = placements.get(Part.HIPS);
 		float[] from = hips.apply(hip);
@@ -187,19 +232,26 @@ class Pose
 		placements.put(footPart, foot);
 	}
 
-	Placement get(Part part)
+	/**
+	 * @param rest where a point of this part is in the resting model
+	 * @param now where the game has it now
+	 * @return where it should be
+	 */
+	float[] place(Part part, float[] rest, float[] now)
 	{
-		return placements.get(part);
+		Placement placement = placements.get(part);
+		if (placement == null)
+		{
+			return now;
+		}
+		return placement.apply(alreadyPosed.contains(part) ? now : rest);
 	}
 
-	float[] getLeftFist()
+	/** @return how far the waist is from where it is in the resting model */
+	float[] getWaistShift(Joints joints)
 	{
-		return leftFist;
-	}
-
-	float[] getRightFist()
-	{
-		return rightFist;
+		float[] waist = placements.get(Part.HIPS).apply(joints.waist);
+		return new float[]{waist[0] - joints.waist[0], waist[1] - joints.waist[1], waist[2] - joints.waist[2]};
 	}
 
 	static float get(float[] settings, Setting setting)

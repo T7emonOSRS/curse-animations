@@ -2,11 +2,14 @@ package com.curseanimations;
 
 import java.awt.Color;
 import java.util.Random;
+import java.util.function.Supplier;
+import lombok.Getter;
 import net.runelite.api.AnimationController;
 import net.runelite.api.Client;
 import net.runelite.api.JagexColor;
 import net.runelite.api.Model;
 import net.runelite.api.ModelData;
+import net.runelite.api.Player;
 import net.runelite.api.gameval.AnimationID;
 
 /**
@@ -33,10 +36,13 @@ class Lightning extends PlayerObject
 	private float thickness;
 	private float zigzag;
 	private float arc;
+	/** Where the joints were when the game last drew this. */
+	@Getter
+	private float[][] joints = {};
 
-	private Lightning(Client client, ModelData model, Color colour)
+	private Lightning(Client client, Supplier<Player> who, ModelData model, Color colour)
 	{
-		super(client);
+		super(client, who);
 		// lit brighter and flatter than usual, so it glows instead of looking like a solid object
 		setModel(model.cloneColors()
 			.recolor(MODEL_COLOUR, JagexColor.rgbToHSL(colour.getRGB(), 1.0d))
@@ -45,13 +51,11 @@ class Lightning extends PlayerObject
 		setAnimationController(new AnimationController(client, AnimationID.NEX_TURMOIL_SPOTANIM));
 	}
 
-	/**
-	 * @return null if the game is still loading the model
-	 */
-	static Lightning create(Client client, Color colour)
+	/** @return null if the game is still loading the model */
+	static Lightning create(Client client, Supplier<Player> who, Color colour)
 	{
 		ModelData model = client.loadModelData(MODEL);
-		return model == null ? null : new Lightning(client, model, colour);
+		return model == null ? null : new Lightning(client, who, model, colour);
 	}
 
 	/**
@@ -102,7 +106,23 @@ class Lightning extends PlayerObject
 		{
 			x[i] = Math.max(from[0], Math.min(to[0], x[i]));
 		}
+		joints = findJoints(model);
 		return model;
+	}
+
+	private float[][] findJoints(Model model)
+	{
+		float[] restX = getBaseModel().getVerticesX();
+		int count = getBaseModel().getVerticesCount();
+		float[][] middles = new float[JOINTS][3];
+		for (int i = 0; i < count; i++)
+		{
+			float[] middle = middles[joint(restX[i])];
+			middle[0] += model.getVerticesX()[i] * JOINTS / count;
+			middle[1] += model.getVerticesY()[i] * JOINTS / count;
+			middle[2] += model.getVerticesZ()[i] * JOINTS / count;
+		}
+		return middles;
 	}
 
 	/**
